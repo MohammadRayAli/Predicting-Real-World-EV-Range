@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""EV Range Lab iteration 1: local, standard-library web app."""
+import argparse
+import json
+import math
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+from ev_range_model import Vehicle, segment_energy, MILE_M
+
+ROOT = Path(__file__).resolve().parent
+
+def calculate(data):
+    if not isinstance(data, dict):
+        raise ValueError('Expected a set of input values.')
+    def number(key, label):
+        try:
+            x = float(data[key])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f'{label} must be a number.')
+        if not math.isfinite(x):
+            raise ValueError(f'{label} must be a finite number.')
+        return x
+    speed = number('speed', 'Speed')
+    efficiency = number('efficiency', 'Average efficiency')
+    capacity = number('capacity', 'Usable battery capacity')
+    start = number('start_soc', 'Starting charge')
+    reserve = number('reserve_soc', 'Reserve charge')
+    temperature = number('temperature', 'Temperature')
+    wind = number('wind', 'Headwind')
+    grade = number('grade', 'Road grade')
+    mass = number('mass', 'Vehicle mass')
+    cd = number('cd', 'Drag coefficient')
+    area = number('area', 'Frontal area')
+    rolling = number('rolling', 'Rolling resistance coefficient')
+    drive = number('drive', 'Drivetrain efficiency')
+    aux = number('aux', 'Base accessory load')
+    heat = number('heat', 'Heating load')
+    cooling = number('cooling', 'Cooling load')
+    pressure = number('pressure', 'Air pressure')
+    if not 0 < speed <= 200:
+        raise ValueError('Speed must be greater than 0 and no more than 200 mph.')
+    if not 0 < efficiency <= 20:
+        raise ValueError('Average efficiency must be greater than 0 and no more than 20 mi/kWh.')
+    if not 0 <= reserve < start <= 100:
+        raise ValueError('Charge must satisfy 0 ≤ reserve < start ≤ 100%.')
+    if not -30 <= grade <= 30:
+        raise ValueError('Road grade must be between -30% and 30%.')
+    if not -100 <= wind <= 100:
+        raise ValueError('Headwind must be between -100 and 100 mph.')
+    if not -100 <= temperature <= 140:
+        raise ValueError('Temperature must be between -100°F and 140°F.')
+    if not 10000 <= pressure <= 120000:
+        raise ValueError('Local air pressure must be 10,000–120,000 Pa.')
+    if not 0 < capacity <= 300:
+        raise ValueError('Usable battery must be greater than 0 and no more than 300 kWh.')
+    if not 0 < mass <= 10000 or not 0 < area <= 15:
+        raise ValueError('Mass must be 0–10,000 kg and frontal area 0–15 m² (both greater than 0).')
+    if not 0 <= cd <= 2 or not 0 <= rolling <= 0.1:
+        raise ValueError('Drag coefficient must be 0–2 and rolling resistance 0–0.1.')
+    if any(not 0 <= n <= 50 for n in (aux, heat, cooling)):
+        raise ValueError('Accessory, heating and cooling loads must each be 0–50 kW.')
+    if not 0 < drive <= 100:
+        raise ValueError('Drivetrain efficiency must be between 0 and 100%.')
+    vehicle = Vehicle(name=str(data.get('vehicle','Custom'))[:100], usable_battery_kwh=capacity,
+        mass_kg=mass, drag_coefficient=cd, frontal_area_m2=area,
+        rolling_resistance_coefficient=rolling, drivetrain_efficiency=drive/100,
+        base_aux_kw=aux, cabin_heat_kw=heat, cabin_cooling_kw=cooling,
+        rated_consumption_wh_per_mile=1000/efficiency)
+    vehicle.validate()
+    # A road grade g is rise/horizontal distance, not rise/road distance.
+    gradient = grade/100
+    elevation_m = MILE_M * gradient / math.sqrt(1 + gradient*gradient)
+    segment = segment_energy(vehicle, 1.0, speed, elevation_m, temperature, wind, pressure)
+    budget = capacity * (start-reserve)/100
+    physics_wh_mile = segment['net_kwh']*1000
+    # One sustained downhill mile cannot predict where a battery fills; do not extrapolate it.
+    physics_range = budget/segment['net_kwh'] if segment['net_kwh'] > 1e-12 else None
+    return {'budget_kwh':budget, 'baseline_wh_mile':1000/efficiency,
+            'baseline_range_miles': budget*efficiency,
+            'physics_wh_mile':physics_wh_mile, 'physics_range_miles':physics_range,
+            'air_density':segment['air_density_kg_m3'],
+            'auxiliary_wh_mile':segment['auxiliary_kwh']*1000,
+            'propulsion_wh_mile':segment['propulsion_kwh']*1000,
+            'regen_wh_mile':segment['potential_regen_kwh']*1000}
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status, content, content_type):
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(content)))
+        self.send_header('Cache-Control','no-store')
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.end_headers()
+        self.wfile.write(content)
+    def do_GET(self):
+        if urlsplit(self.path).path != '/':
+            return self.reply(404,b'Not found','text/plain; charset=utf-8')
+        return self.reply(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
+    def do_POST(self):
+        if urlsplit(self.path).path != '/api/calculate':
+            return self.reply(404,b'Not found','text/plain; charset=utf-8')
+        try:
+            length = int(self.headers.get('Content-Length','0'))
+            if length <= 0 or length > 16000:
+                raise ValueError('Input too large or empty.')
+            data = json.loads(self.rfile.read(length).decode('utf-8'))
+            out = calculate(data)
+            body = json.dumps({'ok':True,'result':out}, allow_nan=False).encode()
+            self.reply(200,body,'application/json; charset=utf-8')
+        except (ValueError, TypeError, UnicodeDecodeError) as exc:
+            self.reply(400,json.dumps({'ok':False,'error':str(exc)}).encode(),'application/json; charset=utf-8')
+
+def main():
+    p=argparse.ArgumentParser(description='Local research GUI; not navigation software.')
+    p.add_argument('--host',default='127.0.0.1',help='bind address (default: 127.0.0.1)')
+    p.add_argument('--port',type=int,default=8000)
+    args=p.parse_args()
+    server=ThreadingHTTPServer((args.host,args.port),Handler)
+    print(f'EV Range Lab is running on http://{args.host}:{args.port} (Ctrl+C to stop)',flush=True)
+    try: server.serve_forever()
+    except KeyboardInterrupt: pass
+    finally: server.server_close()
+if __name__=='__main__': main()
