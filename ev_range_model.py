@@ -110,12 +110,19 @@ def segment_energy(vehicle, distance_miles, speed_mph, elevation_change_m,
     else:
         propulsion_kwh = 0.0
         recovered_kwh = min(-wheel_kwh * vehicle.regen_efficiency, vehicle.max_regen_kw * hours)
-    hvac_kw = (vehicle.cabin_heat_kw if temperature_f < vehicle.heating_below_f else
-               vehicle.cabin_cooling_kw if temperature_f > vehicle.cooling_above_f else 0.0)
+    # Illustrative linear loads, not measured HVAC performance. No step at thresholds.
+    # Entered loads are reached 18 F below heating / 15 F above cooling threshold.
+    hvac_kw = (vehicle.cabin_heat_kw * max(0.0, vehicle.heating_below_f - temperature_f) / 18.0
+               + vehicle.cabin_cooling_kw * max(0.0, temperature_f - vehicle.cooling_above_f) / 15.0)
     auxiliary_kwh = (vehicle.base_aux_kw + hvac_kw) * hours
     return {'net_kwh': propulsion_kwh + auxiliary_kwh - recovered_kwh,
             'propulsion_kwh': propulsion_kwh, 'auxiliary_kwh': auxiliary_kwh,
             'potential_regen_kwh': recovered_kwh, 'air_density_kg_m3': rho}
+
+
+def range_from_energy(budget_kwh, net_kwh_per_mile):
+    """No extrapolated range for zero/negative net demand (including roundoff)."""
+    return budget_kwh / net_kwh_per_mile if net_kwh_per_mile > 1e-12 else None
 
 
 def flat_estimate(vehicle, speed, temperature, headwind, pressure, start_soc, reserve_soc):
@@ -123,7 +130,7 @@ def flat_estimate(vehicle, speed, temperature, headwind, pressure, start_soc, re
     budget = capacity * (start_soc - reserve_soc) / 100
     energy = segment_energy(vehicle, 1, speed, 0, temperature, headwind, pressure)
     wh_per_mile = energy['net_kwh'] * 1000
-    physics_range = budget / energy['net_kwh'] if energy['net_kwh'] > 0 else math.inf
+    physics_range = range_from_energy(budget, energy['net_kwh'])
     baseline_range = budget * 1000 / vehicle.rated_consumption_wh_per_mile
     return capacity, budget, wh_per_mile, physics_range, baseline_range
 
@@ -230,7 +237,8 @@ def main():
             capacity, budget, whmi, phys, base = flat_estimate(vehicle, args.speed, args.temperature, args.headwind, args.pressure, args.start_soc, args.reserve_soc)
             print(f'Temperature-adjusted usable capacity: {capacity:.2f} kWh')
             print(f'Energy available above reserve: {budget:.2f} kWh')
-            print(f'Physics model: {whmi:.1f} Wh/mile; estimated range: {phys:.1f} miles')
+            range_text = f'{phys:.1f} miles' if phys is not None else 'N/A (zero or negative net energy)'
+            print(f'Physics model: {whmi:.1f} Wh/mile; estimated range: {range_text}')
             print(f'Fixed-consumption baseline: {vehicle.rated_consumption_wh_per_mile:.1f} Wh/mile; estimated range: {base:.1f} miles')
     except (ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
         p.exit(2, f'Error: {exc}\n')
