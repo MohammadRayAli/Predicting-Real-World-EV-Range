@@ -6,11 +6,11 @@ import math
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-from ev_range_model import Vehicle, segment_energy, MILE_M
+from ev_range_model import Vehicle, segment_energy, MILE_M, available_capacity, range_from_energy
 
 ROOT = Path(__file__).resolve().parent
 
-def calculate(data):
+def calculate_single(data):
     if not isinstance(data, dict):
         raise ValueError('Expected a set of input values.')
     def number(key, label):
@@ -38,6 +38,12 @@ def calculate(data):
     heat = number('heat', 'Heating load')
     cooling = number('cooling', 'Cooling load')
     pressure = number('pressure', 'Air pressure')
+    # Optional for compatibility with existing API clients. Zero disables capacity loss.
+    cold_loss = 0.0
+    if 'cold_loss' in data:
+        cold_loss = number('cold_loss', 'Cold capacity loss')
+    if not 0 <= cold_loss <= 1:
+        raise ValueError('Cold capacity loss must be between 0 and 1 percent per °F.')
     if not 0 < speed <= 200:
         raise ValueError('Speed must be greater than 0 and no more than 200 mph.')
     if not 0 < efficiency <= 20:
@@ -66,23 +72,54 @@ def calculate(data):
         mass_kg=mass, drag_coefficient=cd, frontal_area_m2=area,
         rolling_resistance_coefficient=rolling, drivetrain_efficiency=drive/100,
         base_aux_kw=aux, cabin_heat_kw=heat, cabin_cooling_kw=cooling,
-        rated_consumption_wh_per_mile=1000/efficiency)
+        rated_consumption_wh_per_mile=1000/efficiency,
+        cold_capacity_loss_per_f=cold_loss/100)
     vehicle.validate()
     # A road grade g is rise/horizontal distance, not rise/road distance.
     gradient = grade/100
     elevation_m = MILE_M * gradient / math.sqrt(1 + gradient*gradient)
     segment = segment_energy(vehicle, 1.0, speed, elevation_m, temperature, wind, pressure)
-    budget = capacity * (start-reserve)/100
+    adjusted_capacity = available_capacity(vehicle, temperature)
+    budget = adjusted_capacity * (start-reserve)/100
     physics_wh_mile = segment['net_kwh']*1000
     # One sustained downhill mile cannot predict where a battery fills; do not extrapolate it.
-    physics_range = budget/segment['net_kwh'] if segment['net_kwh'] > 1e-12 else None
-    return {'budget_kwh':budget, 'baseline_wh_mile':1000/efficiency,
+    physics_range = range_from_energy(budget, segment['net_kwh'])
+    return {'adjusted_capacity_kwh':adjusted_capacity, 'budget_kwh':budget, 'baseline_wh_mile':1000/efficiency,
             'baseline_range_miles': budget*efficiency,
             'physics_wh_mile':physics_wh_mile, 'physics_range_miles':physics_range,
             'air_density':segment['air_density_kg_m3'],
             'auxiliary_wh_mile':segment['auxiliary_kwh']*1000,
             'propulsion_wh_mile':segment['propulsion_kwh']*1000,
             'regen_wh_mile':segment['potential_regen_kwh']*1000}
+
+def calculate(data):
+    """Legacy single temperature or a sampled interval; never average the weather."""
+    if not isinstance(data, dict):
+        raise ValueError('Expected a set of input values.')
+    if 'temperature_min' not in data and 'temperature_max' not in data:
+        return calculate_single(data)
+    try:
+        low = float(data['temperature_min'])
+        high = float(data['temperature_max'])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError('Enter both minimum and maximum temperatures.')
+    if not all(math.isfinite(t) and -100 <= t <= 140 for t in (low, high)):
+        raise ValueError('Temperatures must be finite and between -100°F and 140°F.')
+    if low > high:
+        raise ValueError('Minimum temperature must not exceed maximum temperature.')
+    # At most 241 intervals, spaced no more than 1 F, plus model breakpoints.
+    steps = max(1, math.ceil(high - low))
+    temperatures = {low + (high-low)*i/steps for i in range(steps+1)}
+    temperatures.update(t for t in (50, 68, 80) if low <= t <= high)
+    results = [calculate_single({**data, 'temperature': t}) for t in sorted(temperatures)]
+    bands = {}
+    for key in results[0]:
+        values = [r[key] for r in results]
+        # Any non-extrapolatable scenario means no finite full-interval range.
+        bands[key] = {'min': min(values), 'max': max(values)} if all(v is not None for v in values) else {'min': None, 'max': None}
+    return {'temperature_min': low, 'temperature_max': high,
+            'sample_count': len(results), 'bands': bands,
+            'has_nonpositive_energy': any(r['physics_range_miles'] is None for r in results)}
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, content, content_type):
