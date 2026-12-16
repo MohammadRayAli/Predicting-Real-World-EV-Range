@@ -1,4 +1,4 @@
-# EV Range Lab — version 1.2
+# EV Range Lab — version 2.0
 
 A small local browser GUI backed by Python 3.9+ standard library. It compares a fixed-efficiency range estimate with a steady-speed physics model. **Research/education only: not for real-world navigation, trip planning or charging decisions.**
 
@@ -12,7 +12,7 @@ No pip packages or network access are needed. By default the server binds only t
 
 ## Important assumptions
 
-- The vehicle selector is a **label only**. It does not load exact specifications. The displayed starting inputs (including 3.4 mi/kWh) are illustrative and not a validation data set. Source and enter usable capacity, total mass, Cd, frontal area, rolling resistance, drivetrain efficiency and accessory loads for the exact model year, trim and wheels before presenting outputs as a vehicle comparison.
+- Vehicle catalog (research reference): select a U.S. family, model year and EPA configuration to view reference range and grid electricity-use ratings. The 103 imported entries come from a pinned third-party EPA CSV mirror, not a newly verified direct agency download. EPA configurations do not enumerate every retail trim. **Physics presets are not verified and do not auto-load**; calculator inputs remain custom assumptions. See [source and coverage notes](data/VEHICLE_SOURCES.md) for provenance, gaps and the remaining manufacturer research.
 - Fixed baseline: `available energy = usable kWh × (starting SOC − reserve SOC)/100`; baseline range is energy × user-entered mi/kWh, and baseline Wh/mile is 1000/mi-per-kWh. This efficiency is a fixed historic assumption: it does not change automatically when speed, grade or weather change. If historical consumption already reflects HVAC, don't add an HVAC correction to the baseline on top.
 - Physics: use the underlying `segment_energy` calculation for one road mile at constant speed, wind, temperature, air pressure and grade. Available energy divided by modeled net kWh/mile estimates constant-condition range. Positive wind is a headwind. Grade is rise per horizontal distance; the code converts to elevation over road distance.
 - Temperature changes dry-air density. HVAC now ramps continuously: heating kW = entered heating load × max(0, 50 − °F)/18; cooling kW = entered cooling load × max(0, °F − 80)/15. Thus entered loads apply at 32°F and 95°F, respectively, and keep growing beyond those points. This removes abrupt cutoffs; it is an illustrative linear approximation, not a calibrated heat-pump or cabin model. With HVAC disabled or different assumptions, hotter air can still reduce aerodynamic demand; total consumption is not universally monotonic.
@@ -28,10 +28,54 @@ Run `python -m unittest -v test_app.py`. This covers the fixed baseline, speed/w
 
 ## Validation status
 
-This update has not been validated against measured driving data. Temperature and capacity assumptions remain illustrative. Vehicle presets and a 36-car database are not included.
+This update has not been validated against measured driving data. Temperature and capacity assumptions remain illustrative. Verified physics presets are not included; the reference catalog is incomplete research, not a complete retail-trim database.
 
 ## Weather interval controls
 
 Enter a minimum and maximum temperature, or equal values for a single scenario. The API accepts `temperature_min` and `temperature_max` (−100 to 140°F); legacy `temperature` requests still work. The interval is sampled at spacing no greater than 1°F, including endpoints and the 50/68/80°F model breakpoints. Results and CSV list independent sampled minima/maxima for each metric. They are not confidence bounds, exact mathematical extrema, or a changing-weather route simulation. If any sample has nonpositive net energy, no full-interval physics range is shown.
 
-Wind presets assume calm 0, light 5, moderate 15, or strong 25 mph, with a separate headwind/tailwind choice and custom 0–100 mph magnitude. These are UI assumptions, not official wind categories. The API continues to receive signed sustained along-road `wind` in mph. Crosswinds and gusts are not modeled.
+Wind presets assume calm 0, light 5, moderate 15, or strong 25 mph, with a separate headwind/tailwind choice and custom 0–100 mph magnitude. These are UI assumptions, not official wind categories. The API continues to receive signed sustained along-road `wind` in mph. Gusts are not modeled. A separate crosswind component is available under physics assumptions.
+
+## Energy-balance improvements (2.0)
+
+- Along-road aerodynamic force now uses `0.5 × rho × CdA × u × sqrt(u² + w²)`,
+  where `u` is speed plus signed headwind and `w` is perpendicular crosswind.
+  Zero crosswind reproduces the prior equation. This vector projection assumes
+  constant drag area: side force, yaw-dependent coefficients and tire losses from
+  crosswinds are not calibrated. It is not a vehicle-specific wind tunnel model.
+- Web inputs now expose battery-side regen efficiency and maximum recovery power
+  (defaults remain illustrative 65% and 60 kW). The route CSV accepts optional
+  `crosswind_mph`, default zero; vehicle JSON already supports regen parameters.
+- The expandable energy balance reports signed wheel work from air, tires and
+  elevation; drive/braking losses; HVAC; and base accessories, in Wh/mile. At a
+  single temperature their sum equals net battery demand. Braking losses include
+  unrecovered energy, including power-cap losses. Temperature-band extrema can
+  occur at different samples, so separate row extrema must not be added together.
+- Route CSV output retains unconstrained `modeled_net_kwh` and adds
+  `actual_net_kwh` (battery before minus battery after) and `rejected_regen_kwh`.
+  At a full battery, recovery is curtailed rather than falsely reported as stored.
+  Accounting identity: actual net = modeled net + rejected regeneration. Reserve
+  depletion still truncates the segment at the traveled fraction.
+
+No acceleration cycle, charging-loss model, pack thermal dynamics, SOC-dependent
+regen taper, or measured-data calibration is claimed. The full-battery correction
+applies to route simulation, not extrapolation of a constant-condition web mile.
+
+## Road-grade update (2.0)
+
+Choose a flat, uphill or downhill preset, or enter a custom −30% to +30% grade.
+Grade is rise/horizontal distance, not angle; hill length is **road** distance.
+
+- `grade_mode: sustained` (legacy API default): extrapolates the same slope over
+  the entire range. The UI warns that sustained descents are not realistic routes.
+- `grade_mode: hill`, with positive `hill_miles` up to 1,000: traverses a finite
+  hill using route battery limits, then uses the remaining energy on flat road
+  at unchanged speed, temperature, wind and auxiliary settings. If reserve is
+  reached on the hill, range stops there. At full charge, excess regen is rejected.
+  Temperature-interval requests simulate a separate full scenario per sample.
+- Results show planned hill elevation change, distance actually reached, exit
+  charge, and rejected recovery. Energy-per-mile rows describe the sloped segment,
+  **not** the whole hill-plus-flat average. The baseline remains terrain-independent.
+
+This is a simplified two-part terrain scenario, not map-based routing. It does
+not update air pressure with altitude or model pack temperature / SOC regen taper.

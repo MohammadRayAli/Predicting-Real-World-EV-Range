@@ -80,29 +80,33 @@ def available_capacity(vehicle, temperature_f):
 
 
 def segment_energy(vehicle, distance_miles, speed_mph, elevation_change_m,
-                   temperature_f, headwind_mph, pressure_pa):
+                   temperature_f, headwind_mph, pressure_pa, crosswind_mph=0.0):
     """Constant-speed segment; signed net kWh can be negative on a descent.
 
     distance is road distance, elevation change is vertical; positive wind is
-    a headwind. Drag opposes relative air velocity, including strong tailwinds.
+    a headwind. Drag opposes relative air velocity, including strong tailwinds. Crosswind uses
+    the along-road component of vector drag with constant CdA (no yaw correction).
     """
-    values = (distance_miles, speed_mph, elevation_change_m, temperature_f, headwind_mph, pressure_pa)
+    values = (distance_miles, speed_mph, elevation_change_m, temperature_f, headwind_mph, pressure_pa, crosswind_mph)
     if not all(math.isfinite(x) for x in values):
         raise ValueError('Segment inputs must be finite')
     if distance_miles <= 0 or speed_mph <= 0:
         raise ValueError('Segment distance and speed must be greater than zero')
+    vehicle.validate()
     distance_m = distance_miles * MILE_M
     slope_sine = elevation_change_m / distance_m
     if abs(slope_sine) >= 1:
         raise ValueError('Absolute elevation change must be smaller than segment distance')
     slope_cosine = math.sqrt(1 - slope_sine ** 2)
-    speed_ms = speed_mph * MPH_MS
     air_speed = (speed_mph + headwind_mph) * MPH_MS
     rho = air_density(temperature_f, pressure_pa)
-    drag_n = 0.5 * rho * vehicle.drag_coefficient * vehicle.frontal_area_m2 * air_speed * abs(air_speed)
+    drag_n = 0.5 * rho * vehicle.drag_coefficient * vehicle.frontal_area_m2 * air_speed * math.hypot(air_speed, crosswind_mph * MPH_MS)
     rolling_n = vehicle.rolling_resistance_coefficient * vehicle.mass_kg * G * slope_cosine
     gravity_n = vehicle.mass_kg * G * slope_sine
-    wheel_kwh = (drag_n + rolling_n + gravity_n) * distance_m / 3.6e6
+    aero_kwh = drag_n * distance_m / 3.6e6
+    rolling_kwh = rolling_n * distance_m / 3.6e6
+    grade_kwh = gravity_n * distance_m / 3.6e6
+    wheel_kwh = aero_kwh + rolling_kwh + grade_kwh
     hours = distance_miles / speed_mph
     if wheel_kwh >= 0:
         propulsion_kwh = wheel_kwh / vehicle.drivetrain_efficiency
@@ -117,7 +121,13 @@ def segment_energy(vehicle, distance_miles, speed_mph, elevation_change_m,
     auxiliary_kwh = (vehicle.base_aux_kw + hvac_kw) * hours
     return {'net_kwh': propulsion_kwh + auxiliary_kwh - recovered_kwh,
             'propulsion_kwh': propulsion_kwh, 'auxiliary_kwh': auxiliary_kwh,
-            'potential_regen_kwh': recovered_kwh, 'air_density_kg_m3': rho}
+            'potential_regen_kwh': recovered_kwh, 'air_density_kg_m3': rho,
+            'aero_wheel_kwh': aero_kwh, 'rolling_wheel_kwh': rolling_kwh,
+            'grade_wheel_kwh': grade_kwh,
+            'conversion_loss_kwh': (propulsion_kwh - wheel_kwh if wheel_kwh >= 0
+                                    else -wheel_kwh - recovered_kwh),
+            'base_auxiliary_kwh': vehicle.base_aux_kw * hours,
+            'hvac_kwh': hvac_kw * hours}
 
 
 def range_from_energy(budget_kwh, net_kwh_per_mile):
@@ -155,13 +165,19 @@ def read_route(path, default_temp, default_wind, default_pressure):
                          'elevation_change_m': number('elevation_change_m', 0),
                          'temperature_f': number('temperature_f', default_temp),
                          'headwind_mph': number('headwind_mph', default_wind),
-                         'pressure_pa': number('pressure_pa', default_pressure)})
+                         'pressure_pa': number('pressure_pa', default_pressure),
+                         'crosswind_mph': number('crosswind_mph', 0)})
         if not rows:
             raise ValueError('Route CSV contains no segments')
         return rows
 
 
 def simulate_route(vehicle, rows, start_soc, reserve_soc):
+    vehicle.validate()
+    if not rows:
+        raise ValueError('Route must contain at least one segment')
+    if not all(math.isfinite(v) for v in (start_soc, reserve_soc)) or not 0 <= reserve_soc < start_soc <= 100:
+        raise ValueError('Charge must satisfy 0 <= reserve < start <= 100')
     # Battery capacity is fixed for a route using its first segment's temperature.
     # This avoids inventing/losing energy as ambient temperature changes.
     capacity = available_capacity(vehicle, rows[0]['temperature_f'])
@@ -174,10 +190,16 @@ def simulate_route(vehicle, rows, start_soc, reserve_soc):
         # Constant conditions mean energy varies linearly with distance in a segment.
         fraction = min(1.0, max(0.0, (battery - reserve) / net)) if net > 0 else 1.0
         actual_net = net * fraction
+        # At full charge, excess braking energy is rejected, not stored.
+        previous_battery = battery
         battery = min(capacity, battery - actual_net)
+        rejected_regen = max(0.0, previous_battery - actual_net - capacity)
+        accepted_net = previous_battery - battery
         results.append({'segment': i, 'planned_miles': row['distance_miles'],
                         'traveled_miles': row['distance_miles'] * fraction,
                         'modeled_net_kwh': actual_net,
+                        'actual_net_kwh': accepted_net,
+                        'rejected_regen_kwh': rejected_regen,
                         'battery_kwh': battery, 'soc_percent': 100 * battery / capacity,
                         'completed': fraction >= 1.0 - 1e-12})
         if fraction < 1.0:
