@@ -1,12 +1,13 @@
 import json
 import math
 import threading
+from pathlib import Path
 import unittest
 from http.server import ThreadingHTTPServer
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from app import calculate, Handler
-from ev_range_model import Vehicle, flat_estimate, segment_energy, simulate_route
+from ev_range_model import Vehicle, flat_estimate, segment_energy, simulate_route, G, MILE_M
 
 EXAMPLE = dict(vehicle='Example', speed=70, efficiency=3.4, capacity=75,
                start_soc=100, reserve_soc=10, temperature=68, wind=0, grade=0,
@@ -127,6 +128,112 @@ class CalculatorTests(unittest.TestCase):
         self.assertTrue(result['has_nonpositive_energy'])
         self.assertIsNone(result['bands']['physics_range_miles']['max'])
 
+    def test_analytical_wheel_energy(self):
+        vehicle = Vehicle(drag_coefficient=0, rolling_resistance_coefficient=0,
+                          base_aux_kw=0, cabin_heat_kw=0, cabin_cooling_kw=0)
+        uphill = segment_energy(vehicle, 1, 30, 100, 68, 0, 101325)
+        expected = vehicle.mass_kg * G * 100 / 3.6e6
+        self.assertAlmostEqual(uphill['grade_wheel_kwh'], expected)
+        self.assertAlmostEqual(uphill['net_kwh'], expected/vehicle.drivetrain_efficiency)
+        downhill = segment_energy(vehicle, 1, 30, -100, 68, 0, 101325)
+        self.assertAlmostEqual(downhill['net_kwh'], -expected*vehicle.regen_efficiency)
+
+    def test_energy_balance_conserved(self):
+        for grade in (-10, -2, 0, 3):
+            for wind in (-90, 0, 30):
+                r = calculate({**EXAMPLE, 'grade': grade, 'wind': wind, 'crosswind': 20})
+                wheel = sum(r[k] for k in ('aero_wheel_wh_mile', 'rolling_wheel_wh_mile', 'grade_wheel_wh_mile'))
+                total = wheel + r['conversion_loss_wh_mile'] + r['base_auxiliary_wh_mile'] + r['hvac_wh_mile']
+                self.assertAlmostEqual(total, r['physics_wh_mile'])
+                self.assertGreaterEqual(r['conversion_loss_wh_mile'], 0)
+
+    def test_crosswind_vector_and_symmetry(self):
+        calm = calculate(EXAMPLE)
+        left = calculate({**EXAMPLE, 'crosswind': 30})
+        right = calculate({**EXAMPLE, 'crosswind': -30})
+        self.assertAlmostEqual(left['physics_wh_mile'], right['physics_wh_mile'])
+        self.assertGreater(left['physics_wh_mile'], calm['physics_wh_mile'])
+        expected_ratio = math.hypot(70, 30)/70
+        self.assertAlmostEqual(left['aero_wheel_wh_mile']/calm['aero_wheel_wh_mile'], expected_ratio)
+        # No along-road air velocity means no longitudinal aerodynamic force.
+        matched = calculate({**EXAMPLE, 'wind': -70, 'crosswind': 30})
+        self.assertEqual(matched['aero_wheel_wh_mile'], 0)
+
+    def test_regen_controls(self):
+        downhill = calculate({**EXAMPLE, 'grade': -10})
+        no_regen = calculate({**EXAMPLE, 'grade': -10, 'regen': 0})
+        capped = calculate({**EXAMPLE, 'grade': -10, 'max_regen': 1})
+        self.assertEqual(no_regen['regen_wh_mile'], 0)
+        self.assertAlmostEqual(capped['regen_wh_mile'], 1000/70)
+        self.assertLess(downhill['physics_wh_mile'], no_regen['physics_wh_mile'])
+        for change in ({'regen': 101}, {'max_regen': -1}, {'crosswind': float('nan')}):
+            with self.assertRaises(ValueError):
+                calculate({**EXAMPLE, **change})
+
+    def test_route_battery_accounting_and_partial_segment(self):
+        down = dict(distance_miles=1, speed_mph=30, elevation_change_m=-200,
+                    temperature_f=68, headwind_mph=0, pressure_pa=101325)
+        for start in (50, 100):
+            capacity, results = simulate_route(Vehicle(), [down], start, 10)
+            r = results[0]
+            self.assertAlmostEqual(r['actual_net_kwh'], capacity*start/100-r['battery_kwh'])
+            self.assertAlmostEqual(r['actual_net_kwh'], r['modeled_net_kwh']+r['rejected_regen_kwh'])
+        long = {**down, 'distance_miles': 1000, 'elevation_change_m': 0}
+        capacity, results = simulate_route(Vehicle(), [long], 20, 10)
+        self.assertFalse(results[0]['completed'])
+        self.assertAlmostEqual(results[0]['battery_kwh'], capacity*0.1)
+        for rows, start, reserve in (([], 100, 10), ([down], 101, 10), ([down], 10, 20)):
+            with self.assertRaises(ValueError): simulate_route(Vehicle(), rows, start, reserve)
+
+    def test_finite_flat_hill_matches_sustained_flat(self):
+        sustained = calculate(EXAMPLE)
+        finite = calculate({**EXAMPLE, 'grade_mode': 'hill', 'hill_miles': 5})
+        self.assertAlmostEqual(finite['physics_range_miles'], sustained['physics_range_miles'])
+        self.assertEqual(finite['hill_elevation_change_m'], 0)
+
+    def test_finite_hill_elevation_and_battery_limits(self):
+        up = calculate({**EXAMPLE, 'grade': 5, 'grade_mode': 'hill', 'hill_miles': 5})
+        expected = 5*MILE_M*0.05/math.sqrt(1+0.05**2)
+        self.assertAlmostEqual(up['hill_elevation_change_m'], expected)
+        self.assertLess(up['physics_range_miles'], calculate(EXAMPLE)['physics_range_miles'])
+        down = calculate({**EXAMPLE, 'grade': -10, 'grade_mode': 'hill', 'hill_miles': 5})
+        self.assertIsNotNone(down['physics_range_miles'])
+        self.assertEqual(down['hill_exit_soc_percent'], 100)
+        self.assertGreater(down['hill_rejected_regen_kwh'], 0)
+        self.assertAlmostEqual(down['physics_range_miles'], 5+calculate(EXAMPLE)['physics_range_miles'])
+        stopped = calculate({**EXAMPLE, 'grade': 8, 'grade_mode': 'hill', 'hill_miles': 1000})
+        self.assertLess(stopped['hill_traveled_miles'], 1000)
+        self.assertAlmostEqual(stopped['physics_range_miles'], stopped['hill_traveled_miles'])
+        self.assertAlmostEqual(stopped['hill_exit_soc_percent'], 10)
+
+    def test_hill_interval_and_validation(self):
+        r = calculate({**EXAMPLE, 'grade': -5, 'grade_mode': 'hill', 'hill_miles': 5,
+                       'temperature_min': 30, 'temperature_max': 50})
+        self.assertIn('hill_exit_soc_percent', r['bands'])
+        self.assertIsNotNone(r['bands']['physics_range_miles']['min'])
+        for change in ({'grade_mode': 'invalid'}, {'grade_mode': 'hill'},
+                       {'grade_mode': 'hill', 'hill_miles': 0},
+                       {'grade_mode': 'hill', 'hill_miles': float('nan')}):
+            with self.assertRaises(ValueError): calculate({**EXAMPLE, **change})
+
+    def test_vehicle_catalog_integrity(self):
+        catalog = json.loads((Path(__file__).parent/'data/vehicle_catalog.json').read_text())
+        rows = catalog['vehicles']
+        self.assertEqual(len(rows), 103)
+        self.assertEqual(len({v['epa_id'] for v in rows}), len(rows))
+        self.assertEqual({v['family'] for v in rows},
+                         {'Volkswagen ID.4', 'Tesla Model Y', 'Ford Mustang Mach-E'})
+        self.assertEqual(catalog['market'], 'US')
+        for row in rows:
+            self.assertGreater(row['epa_range_miles'], 0)
+            self.assertGreater(row['epa_combined_kwh_per_100_miles'], 0)
+            self.assertIsNone(row['physics'])
+            self.assertIsNone(row['retail_trim_mapping'])
+            self.assertTrue(row['source_url'].endswith('id='+str(row['epa_id'])))
+        vw = next(v for v in rows if v['epa_id'] == 46036)
+        self.assertEqual((vw['year'], vw['configuration'], vw['epa_range_miles']),
+                         (2023, 'ID.4 Pro S', 275))
+
     def test_http_api_and_static(self):
         server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
         thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
@@ -134,6 +241,8 @@ class CalculatorTests(unittest.TestCase):
             url=f'http://127.0.0.1:{server.server_port}'
             with urlopen(url+'/') as resp:
                 self.assertIn('EV Range Lab',resp.read().decode())
+            with urlopen(url+'/api/vehicles') as resp:
+                self.assertEqual(len(json.load(resp)['vehicles']), 103)
             req=Request(url+'/api/calculate',data=json.dumps(EXAMPLE).encode(),headers={'Content-Type':'application/json'})
             with urlopen(req) as resp:
                 result=json.load(resp)
