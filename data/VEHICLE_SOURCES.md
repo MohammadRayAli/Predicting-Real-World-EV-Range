@@ -2,7 +2,7 @@
 
 ## Scope and limitations
 
-The 103 entries are EPA **configurations**, not a complete catalog of retail
+The 195 entries are EPA **configurations**, not a complete catalog of retail
 trims. They cover the matching families in one pinned, third-party copy of the
 EPA/DOE vehicles CSV. Neither current completeness nor row-by-row agreement with
 the agency download has been established. Do not advertise this as “all trims and
@@ -11,6 +11,14 @@ years with verified physics.” Model years can precede their calendar year.
 - Volkswagen ID.4: 2021–2026 in this snapshot.
 - Ford Mustang Mach-E: 2021–2026 in this snapshot.
 - Tesla Model Y: 2020–2027 in this snapshot.
+- Subaru Trailseeker: 2026–2027, 4 configurations.
+- Toyota bZ: 2026–2027, 11 configurations (excludes bZ4X and bZ Woodland).
+- Tesla Model 3: 2017–2027, 46 configurations.
+- Cadillac LYRIQ: 2023–2027, 19 configurations; excludes the specialty Hearse record.
+- Cadillac OPTIQ: 2026–2027, 12 configurations. No 2025 entry is present in this snapshot; this is a coverage gap, not a claim that the model did not exist.
+
+These new families are reference-only, with the same mirror-verification limits.
+Model-year coverage reflects the snapshot and is not a current availability claim.
 
 Original agency download: https://www.fueleconomy.gov/feg/download.shtml
 
