@@ -219,10 +219,12 @@ class CalculatorTests(unittest.TestCase):
     def test_vehicle_catalog_integrity(self):
         catalog = json.loads((Path(__file__).parent/'data/vehicle_catalog.json').read_text())
         rows = catalog['vehicles']
-        self.assertEqual(len(rows), 103)
+        self.assertEqual(len(rows), 195)
         self.assertEqual(len({v['epa_id'] for v in rows}), len(rows))
         self.assertEqual({v['family'] for v in rows},
-                         {'Volkswagen ID.4', 'Tesla Model Y', 'Ford Mustang Mach-E'})
+                         {'Volkswagen ID.4', 'Tesla Model Y', 'Ford Mustang Mach-E',
+                          'Subaru Trailseeker', 'Toyota bZ', 'Tesla Model 3',
+                          'Cadillac LYRIQ', 'Cadillac OPTIQ'})
         self.assertEqual(catalog['market'], 'US')
         for row in rows:
             self.assertGreater(row['epa_range_miles'], 0)
@@ -230,6 +232,18 @@ class CalculatorTests(unittest.TestCase):
             self.assertIsNone(row['physics'])
             self.assertIsNone(row['retail_trim_mapping'])
             self.assertTrue(row['source_url'].endswith('id='+str(row['epa_id'])))
+        expected = {'Cadillac LYRIQ': (19, 2023, 2027),
+                    'Cadillac OPTIQ': (12, 2026, 2027),
+                    'Subaru Trailseeker': (4, 2026, 2027),
+                    'Toyota bZ': (11, 2026, 2027), 'Tesla Model 3': (46, 2017, 2027)}
+        for family, (count, first, last) in expected.items():
+            matching = [v for v in rows if v['family'] == family]
+            self.assertEqual(len(matching), count)
+            self.assertEqual(min(v['year'] for v in matching), first)
+            self.assertEqual(max(v['year'] for v in matching), last)
+        self.assertFalse(any(v['family'] == 'Toyota bZ' and
+                             ('bZ4X' in v['configuration'] or 'Woodland' in v['configuration']) for v in rows))
+        self.assertFalse(any('Hearse' in v['configuration'] for v in rows))
         vw = next(v for v in rows if v['epa_id'] == 46036)
         self.assertEqual((vw['year'], vw['configuration'], vw['epa_range_miles']),
                          (2023, 'ID.4 Pro S', 275))
@@ -242,7 +256,7 @@ class CalculatorTests(unittest.TestCase):
             with urlopen(url+'/') as resp:
                 self.assertIn('EV Range Lab',resp.read().decode())
             with urlopen(url+'/api/vehicles') as resp:
-                self.assertEqual(len(json.load(resp)['vehicles']), 103)
+                self.assertEqual(len(json.load(resp)['vehicles']), 195)
             req=Request(url+'/api/calculate',data=json.dumps(EXAMPLE).encode(),headers={'Content-Type':'application/json'})
             with urlopen(req) as resp:
                 result=json.load(resp)

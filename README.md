@@ -1,4 +1,4 @@
-# EV Range Lab — version 2.0
+# EV Range Lab — version 3.0 Beta (prerelease)
 
 A small local browser GUI backed by Python 3.9+ standard library. It compares a fixed-efficiency range estimate with a steady-speed physics model. **Research/education only: not for real-world navigation, trip planning or charging decisions.**
 
@@ -12,7 +12,7 @@ No pip packages or network access are needed. By default the server binds only t
 
 ## Important assumptions
 
-- Vehicle catalog (research reference): select a U.S. family, model year and EPA configuration to view reference range and grid electricity-use ratings. The 103 imported entries come from a pinned third-party EPA CSV mirror, not a newly verified direct agency download. EPA configurations do not enumerate every retail trim. **Physics presets are not verified and do not auto-load**; calculator inputs remain custom assumptions. See [source and coverage notes](data/VEHICLE_SOURCES.md) for provenance, gaps and the remaining manufacturer research.
+- Vehicle catalog (research reference): select a U.S. family, model year and EPA configuration to view reference range and grid electricity-use ratings. The 195 imported entries come from a pinned third-party EPA CSV mirror, not a newly verified direct agency download. EPA configurations do not enumerate every retail trim. **Physics presets are not verified and do not auto-load**; calculator inputs remain custom assumptions. See [source and coverage notes](data/VEHICLE_SOURCES.md) for provenance, gaps and the remaining manufacturer research.
 - Fixed baseline: `available energy = usable kWh × (starting SOC − reserve SOC)/100`; baseline range is energy × user-entered mi/kWh, and baseline Wh/mile is 1000/mi-per-kWh. This efficiency is a fixed historic assumption: it does not change automatically when speed, grade or weather change. If historical consumption already reflects HVAC, don't add an HVAC correction to the baseline on top.
 - Physics: use the underlying `segment_energy` calculation for one road mile at constant speed, wind, temperature, air pressure and grade. Available energy divided by modeled net kWh/mile estimates constant-condition range. Positive wind is a headwind. Grade is rise per horizontal distance; the code converts to elevation over road distance.
 - Temperature changes dry-air density. HVAC now ramps continuously: heating kW = entered heating load × max(0, 50 − °F)/18; cooling kW = entered cooling load × max(0, °F − 80)/15. Thus entered loads apply at 32°F and 95°F, respectively, and keep growing beyond those points. This removes abrupt cutoffs; it is an illustrative linear approximation, not a calibrated heat-pump or cabin model. With HVAC disabled or different assumptions, hotter air can still reduce aerodynamic demand; total consumption is not universally monotonic.
@@ -79,3 +79,7 @@ Grade is rise/horizontal distance, not angle; hill length is **road** distance.
 
 This is a simplified two-part terrain scenario, not map-based routing. It does
 not update air pressure with altitude or model pack temperature / SOC regen taper.
+
+## 3.0 Beta scope
+
+This prerelease expands the reference catalog to eight families and 195 EPA configurations. Subaru Trailseeker, Toyota bZ, Tesla Model 3, Cadillac LYRIQ and Cadillac OPTIQ join the previous three families. It does not add verified vehicle-specific physics presets. The planned Mach-E physics work for 2.1 is still research only; no 2.1 fix is included. The catalog remains a pinned third-party EPA mirror with coverage gaps documented in data/VEHICLE_SOURCES.md.
